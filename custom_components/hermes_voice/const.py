@@ -26,6 +26,8 @@ CONF_SEND_TIME: Final = "send_time"
 CONF_AVOID_NAME: Final = "avoid_name"
 CONF_SCREEN_ACTIVITY: Final = "screen_activity"
 CONF_ACTIVITY_PORT: Final = "activity_port"
+CONF_LATE_REPLY_AFTER: Final = "late_reply_after"
+CONF_LATE_REPLY_PHRASE: Final = "late_reply_phrase"
 
 SESSION_PER_CONVERSATION: Final = "per_conversation"
 SESSION_PER_DEVICE: Final = "per_device"
@@ -57,6 +59,12 @@ DEFAULT_SEND_TIME: Final = True
 DEFAULT_AVOID_NAME: Final = True
 DEFAULT_SCREEN_ACTIVITY: Final = ACTIVITY_PROFILE
 DEFAULT_ACTIVITY_PORT: Final = 8660
+# Seconds before a slow turn is handed back with the late-reply phrase and its answer announced on the
+# satellite when it lands. 0 = off: the turn waits up to the timeout, as before.
+DEFAULT_LATE_REPLY_AFTER: Final = 0
+DEFAULT_LATE_REPLY_PHRASE: Final = "Still thinking. I'll tell you when it's ready."
+# How long a handed-back turn may keep running before its answer is given up on.
+LATE_REPLY_MAX_SECONDS: Final = 180
 
 DEFAULT_OPTIONS: Final = {
     CONF_SESSION_MODE: DEFAULT_SESSION_MODE,
@@ -72,6 +80,8 @@ DEFAULT_OPTIONS: Final = {
     CONF_AVOID_NAME: DEFAULT_AVOID_NAME,
     CONF_SCREEN_ACTIVITY: DEFAULT_SCREEN_ACTIVITY,
     CONF_ACTIVITY_PORT: DEFAULT_ACTIVITY_PORT,
+    CONF_LATE_REPLY_AFTER: DEFAULT_LATE_REPLY_AFTER,
+    CONF_LATE_REPLY_PHRASE: DEFAULT_LATE_REPLY_PHRASE,
 }
 
 # Hermes API server headers (hermes-agent gateway/platforms/api_server_openai_routes.py).

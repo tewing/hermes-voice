@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any, Literal
@@ -9,7 +10,8 @@ from typing import Any, Literal
 from homeassistant.components import conversation
 from homeassistant.const import MATCH_ALL
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers import llm
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers import entity_registry as er, llm
 from homeassistant.helpers.device_registry import DeviceEntryType, DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util import dt as dt_util
@@ -22,6 +24,8 @@ from .const import (
     CONF_DISPLAY_NAME,
     CONF_FALLBACK_MESSAGE,
     CONF_IDLE_RESET_MINUTES,
+    CONF_LATE_REPLY_AFTER,
+    CONF_LATE_REPLY_PHRASE,
     CONF_SEND_TIME,
     CONF_SESSION_MODE,
     CONF_STREAM,
@@ -31,8 +35,10 @@ from .const import (
     CONF_VOICE_INSTRUCTION,
     CONF_WORKING_PHRASE,
     DEFAULT_DISPLAY_NAME,
+    DEFAULT_LATE_REPLY_PHRASE,
     DEFAULT_OPTIONS,
     DOMAIN,
+    LATE_REPLY_MAX_SECONDS,
     LOGGER,
     MAX_HEADER_LEN,
 )
@@ -171,13 +177,13 @@ class HermesConversationEntity(conversation.ConversationEntity):
             "system_prompt": system_prompt,
             "session_id": session_id,
             "user_key": render_user_key(self._opt(CONF_USER_KEY), user_id, user_input.device_id),
-            "request_timeout": float(self._opt(CONF_TIMEOUT)),
+            "request_timeout": self._request_timeout(),
         }
         screen = _Screen(async_get_hub(self.hass), user_input.device_id)
         screen.start(user_input.text)
         if self._opt(CONF_STREAM):
             async for _content in chat_log.async_add_delta_content_stream(
-                user_input.agent_id, self._stream_deltas(request, session_id, screen)
+                user_input.agent_id, self._stream_deltas(request, session_id, screen, user_input.device_id)
             ):
                 pass
             screen.done()
@@ -218,6 +224,15 @@ class HermesConversationEntity(conversation.ConversationEntity):
             )
         return conversation.async_get_result_from_chat_log(user_input, chat_log)
 
+    def _late_reply_after(self) -> float:
+        """Seconds before a slow streamed turn is handed back; 0 when late replies are off."""
+        return float(self._opt(CONF_LATE_REPLY_AFTER) or 0) if self._opt(CONF_STREAM) else 0.0
+
+    def _request_timeout(self) -> float:
+        timeout = float(self._opt(CONF_TIMEOUT))
+        # A handed-back turn keeps reading Hermes' stream after Home Assistant's turn has ended.
+        return max(timeout, LATE_REPLY_MAX_SECONDS) if self._late_reply_after() else timeout
+
     def _log_failure(self, err: HermesError, session_id: str) -> None:
         kind = (
             "rate limited"
@@ -229,13 +244,17 @@ class HermesConversationEntity(conversation.ConversationEntity):
         LOGGER.warning("Hermes turn failed (%s, session %s): %s", kind, session_id, err)
 
     async def _stream_deltas(
-        self, request: dict[str, Any], session_id: str, screen: _Screen
+        self, request: dict[str, Any], session_id: str, screen: _Screen, device_id: str | None = None
     ) -> AsyncIterator[conversation.AssistantContentDeltaDict | conversation.ToolResultContentDeltaDict]:
         """Turn Hermes' stream into chat log deltas.
 
         Tools Hermes runs itself are recorded as external tool calls. When a tool starts before
         anything was said, the working phrase is spoken first; text followed by a tool call makes
         the Assist pipeline start text-to-speech right away instead of after the whole reply.
+
+        With late replies on, a turn still running after late_reply_after seconds is handed back
+        with the late-reply phrase; the rest of Hermes' answer is announced on the device's
+        satellite when it lands (_finish_late).
         """
         whole_sentences = bool(self._opt(CONF_VOICE_CLEANUP))  # the chunker hands on whole sentences
         chunker = VoiceChunker(whole_sentences, bool(self._opt(CONF_AVOID_NAME)))
@@ -243,7 +262,7 @@ class HermesConversationEntity(conversation.ConversationEntity):
         role: str = "assistant"
         said_anything = False  # in this whole turn
         answer_text = False  # in the current assistant message
-        open_tools: set[str] = set()
+        open_tools: dict[str, str] = {}  # tool call id -> tool name
         yield {"role": "assistant"}
 
         def assistant() -> list[conversation.AssistantContentDeltaDict]:
@@ -269,8 +288,35 @@ class HermesConversationEntity(conversation.ConversationEntity):
             said_anything = answer_text = True
             return {"content": text.strip() + "\n\n"}
 
+        # Hermes' stream is read by its own task so a handed-back turn can keep reading it.
+        events: asyncio.Queue[Any] = asyncio.Queue()
+        done = object()
+
+        async def pump() -> None:
+            try:
+                async for item in self.entry.runtime_data.client.async_chat_stream(**request):
+                    events.put_nowait(item)
+            except HermesError as err:
+                events.put_nowait(err)
+            finally:
+                events.put_nowait(done)
+
+        self.hass.async_create_background_task(pump(), f"hermes_voice turn {session_id}")
+        late_after = self._late_reply_after()
+        deadline = asyncio.get_running_loop().time() + late_after if late_after else None
+        handed_back = False
         try:
-            async for event in self.entry.runtime_data.client.async_chat_stream(**request):
+            while True:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        event = await events.get()
+                except TimeoutError:
+                    handed_back = True
+                    break
+                if event is done:
+                    break
+                if isinstance(event, HermesError):
+                    raise event
                 if isinstance(event, ToolEvent):
                     screen.tool(event)
                 if isinstance(event, TextDelta):
@@ -286,7 +332,7 @@ class HermesConversationEntity(conversation.ConversationEntity):
                         yield say(piece)
                     if not said_anything and working_phrase:
                         yield say(working_phrase)
-                    open_tools.add(event.tool_call_id)
+                    open_tools[event.tool_call_id] = event.tool
                     yield {
                         "tool_calls": [
                             llm.ToolInput(
@@ -298,7 +344,7 @@ class HermesConversationEntity(conversation.ConversationEntity):
                         ]
                     }
                 elif isinstance(event, ToolEvent) and event.tool_call_id in open_tools:
-                    open_tools.discard(event.tool_call_id)
+                    open_tools.pop(event.tool_call_id, None)
                     role = "tool_result"
                     yield {
                         "role": "tool_result",
@@ -306,7 +352,24 @@ class HermesConversationEntity(conversation.ConversationEntity):
                         "tool_name": event.tool,
                         "result": llm.ToolResult(data={"status": "completed"}),
                     }
-            if piece := chunker.flush():
+            if handed_back:
+                for call_id, name in open_tools.items():  # keep the chat log well formed
+                    yield {
+                        "role": "tool_result",
+                        "tool_call_id": call_id,
+                        "tool_name": name,
+                        "result": llm.ToolResult(data={"status": "continuing in the background"}),
+                    }
+                    role = "tool_result"
+                for d in assistant():
+                    yield d
+                yield say(self._opt(CONF_LATE_REPLY_PHRASE) or DEFAULT_LATE_REPLY_PHRASE)
+                # The chunker keeps any half-said sentence, so only the unheard rest is announced.
+                self.hass.async_create_background_task(
+                    self._finish_late(events, done, chunker, device_id, session_id, screen),
+                    f"hermes_voice late reply {session_id}",
+                )
+            elif piece := chunker.flush():
                 for d in assistant():
                     yield d
                 yield say(piece)
@@ -321,6 +384,64 @@ class HermesConversationEntity(conversation.ConversationEntity):
             for d in assistant():
                 yield d
             yield say(self._opt(CONF_FALLBACK_MESSAGE))
+
+    async def _finish_late(
+        self,
+        events: asyncio.Queue[Any],
+        done: object,
+        chunker: VoiceChunker,
+        device_id: str | None,
+        session_id: str,
+        screen: _Screen,
+    ) -> None:
+        """Read the rest of a handed-back turn and announce its answer on the satellite it came from."""
+        parts: list[str] = []
+        failed = False
+        try:
+            async with asyncio.timeout(LATE_REPLY_MAX_SECONDS):
+                while (event := await events.get()) is not done:
+                    if isinstance(event, HermesError):
+                        self._log_failure(event, session_id)
+                        failed = True
+                    elif isinstance(event, TextDelta):
+                        screen.delta(event.text)
+                        if piece := chunker.feed(event.text):
+                            parts.append(piece)
+        except TimeoutError:
+            LOGGER.warning("Late reply gave up after %ss (session %s)", LATE_REPLY_MAX_SECONDS, session_id)
+            failed = True
+        if piece := chunker.flush():
+            parts.append(piece)
+        text = " ".join(p.strip() for p in parts if p.strip())
+        await self._announce(device_id, self._opt(CONF_FALLBACK_MESSAGE) if failed or not text else text)
+
+    async def _announce(self, device_id: str | None, text: str) -> None:
+        """Speak text on the assist satellite of the device a turn came from."""
+        registry = er.async_get(self.hass)
+        satellite = (
+            next(
+                (
+                    e.entity_id
+                    for e in er.async_entries_for_device(registry, device_id)
+                    if e.domain == "assist_satellite"
+                ),
+                None,
+            )
+            if device_id
+            else None
+        )
+        if satellite is None:
+            LOGGER.warning("No assist satellite on device %s to announce a late reply: %s", device_id, text)
+            return
+        try:
+            await self.hass.services.async_call(
+                "assist_satellite",
+                "announce",
+                {"entity_id": satellite, "message": text, "preannounce": False},
+                blocking=True,
+            )
+        except HomeAssistantError as err:
+            LOGGER.warning("Could not announce a late reply on %s: %s", satellite, err)
 
 
 class _Screen:

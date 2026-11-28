@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.2.0.1 (tewing fork) — 2026-11-28
+
+- Late replies (`late_reply_after`, off by default): a streamed turn still running after that many seconds
+  is handed back with a short phrase ("Still thinking. I'll tell you when it's ready."), Hermes keeps
+  working, and its answer is announced with `assist_satellite.announce` on the satellite you spoke to.
+  A turn that fails or runs past 3 minutes announces the fallback message. Lets slow answers through
+  Home Assistant's turn without raising the timeout.
+
 ## Unreleased
 
 - Hermes Visual Memory is now also a native Hermes plugin (`extras/visual-memory`, `plugin.yaml`): the seven

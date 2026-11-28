@@ -38,6 +38,8 @@ from .const import (
     CONF_DISPLAY_NAME,
     CONF_FALLBACK_MESSAGE,
     CONF_IDLE_RESET_MINUTES,
+    CONF_LATE_REPLY_AFTER,
+    CONF_LATE_REPLY_PHRASE,
     CONF_MODEL,
     CONF_SCREEN_ACTIVITY,
     CONF_SEND_TIME,
@@ -191,6 +193,12 @@ class HermesVoiceOptionsFlow(OptionsFlowWithReload):
                 vol.Required(CONF_VOICE_CLEANUP): BooleanSelector(),
                 vol.Optional(CONF_STREAM, default=True): BooleanSelector(),
                 vol.Optional(CONF_WORKING_PHRASE, default=""): str,
+                vol.Optional(CONF_LATE_REPLY_AFTER, default=0): NumberSelector(
+                    NumberSelectorConfig(
+                        min=0, max=300, step=1, mode=NumberSelectorMode.BOX, unit_of_measurement="s"
+                    )
+                ),
+                vol.Optional(CONF_LATE_REPLY_PHRASE, default=""): str,
                 vol.Optional(CONF_SEND_TIME, default=True): BooleanSelector(),
                 vol.Optional(CONF_AVOID_NAME, default=True): BooleanSelector(),
                 vol.Optional(CONF_SCREEN_ACTIVITY, default=DEFAULT_SCREEN_ACTIVITY): SelectSelector(
